@@ -1,0 +1,4 @@
+interface:
+  display_name: "QRelay Project Guide"
+  short_description: "Maintain the offline Flutter QR transfer app"
+  default_prompt: "Use $qrx-project to safely extend QRelay while preserving its offline protocol and platform constraints."

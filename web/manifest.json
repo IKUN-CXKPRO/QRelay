@@ -1,0 +1,35 @@
+{
+    "name": "QRelay 离线快传",
+    "short_name": "QRelay",
+    "start_url": ".",
+    "display": "standalone",
+    "background_color": "#F3F5F2",
+    "theme_color": "#16785B",
+    "description": "通过动态二维码离线传输文字、文件与能力包。",
+    "orientation": "any",
+    "prefer_related_applications": false,
+    "icons": [
+        {
+            "src": "icons/Icon-192.png",
+            "sizes": "192x192",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-512.png",
+            "sizes": "512x512",
+            "type": "image/png"
+        },
+        {
+            "src": "icons/Icon-maskable-192.png",
+            "sizes": "192x192",
+            "type": "image/png",
+            "purpose": "maskable"
+        },
+        {
+            "src": "icons/Icon-maskable-512.png",
+            "sizes": "512x512",
+            "type": "image/png",
+            "purpose": "maskable"
+        }
+    ]
+}

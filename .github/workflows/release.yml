@@ -1,0 +1,428 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag (defaults to manual-<run number>)"
+        required: false
+        type: string
+      prerelease:
+        description: "Mark a manually dispatched release as a prerelease"
+        required: true
+        default: true
+        type: boolean
+
+concurrency:
+  group: qrelay-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: 3.44.5
+
+jobs:
+  validate:
+    name: Validate source
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Disable Flutter analytics
+        run: flutter config --no-analytics
+
+      - name: Restore locked dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Check formatting
+        run: dart format --output=none --set-exit-if-changed lib test
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test
+        run: flutter test
+
+      - name: Verify redistribution notices
+        shell: bash
+        run: |
+          for legal_file in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+            test -s "$legal_file" || {
+              echo "Missing or empty redistribution notice: $legal_file" >&2
+              exit 1
+            }
+          done
+
+  android:
+    name: Build Android APK
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Restore locked dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Build release APK
+        run: flutter build apk --release --no-pub
+
+      - name: Verify release permissions
+        shell: bash
+        run: |
+          aapt_path="$(find "${ANDROID_HOME}/build-tools" -type f -name aapt | sort -V | tail -n 1)"
+          test -n "$aapt_path"
+          "$aapt_path" dump permissions build/app/outputs/flutter-apk/app-release.apk | tee android-permissions.txt
+          if grep -Eq "android.permission.(INTERNET|ACCESS_NETWORK_STATE|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|READ_MEDIA_(IMAGES|VIDEO|AUDIO))" android-permissions.txt; then
+            echo "Forbidden network or broad-storage permission found in the release APK." >&2
+            exit 1
+          fi
+
+      - name: Package Android distribution
+        shell: bash
+        run: |
+          package_dir="qrelay-android-universal-ci-debug-signed"
+          mkdir "$package_dir"
+          mv build/app/outputs/flutter-apk/app-release.apk \
+            "$package_dir/qrelay-android-universal-ci-debug-signed.apk"
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md "$package_dir/"
+          zip -qry "${package_dir}.zip" "$package_dir"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: qrelay-android-universal-ci-debug-signed.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  web:
+    name: Build offline Web bundle
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Restore locked dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Build Web with local engine resources
+        run: flutter build web --release --no-web-resources-cdn --no-pub
+
+      - name: Verify local CanvasKit selection
+        run: grep -Fq '"useLocalCanvasKit":true' build/web/flutter_bootstrap.js
+
+      - name: Package Web bundle
+        shell: bash
+        run: |
+          package_dir="qrelay-web-offline"
+          mkdir "$package_dir"
+          cp -R build/web/. "$package_dir/"
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md "$package_dir/"
+          tar -czf "${package_dir}.tar.gz" "$package_dir"
+
+      - name: Upload Web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-release
+          path: qrelay-web-offline.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  macos:
+    name: Build macOS app
+    needs: validate
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Restore locked dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Build release app
+        run: flutter build macos --release --no-pub
+
+      - name: Package ad-hoc-signed app
+        shell: bash
+        run: |
+          app_path="$(find build/macos/Build/Products/Release -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$app_path"
+          case "$(uname -m)" in
+            x86_64) artifact_arch="x64" ;;
+            arm64) artifact_arch="arm64" ;;
+            *) echo "Unsupported runner architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          package_dir="qrelay-macos-${artifact_arch}-ad-hoc-signed-not-notarized"
+          mkdir "$package_dir"
+          ditto "$app_path" "$package_dir/$(basename "$app_path")"
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md "$package_dir/"
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$package_dir" "${package_dir}.zip"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: qrelay-macos-*-ad-hoc-signed-not-notarized.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  ios:
+    name: Build unsigned iOS app
+    needs: validate
+    runs-on: macos-14
+    timeout-minutes: 40
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Restore locked dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Build without code signing
+        run: flutter build ios --release --no-codesign --no-pub
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          package_dir="qrelay-ios-device-arm64-unsigned"
+          mkdir Payload
+          cp -R build/ios/iphoneos/Runner.app Payload/
+          zip -qry "${package_dir}.ipa" Payload
+          mkdir "$package_dir"
+          mv "${package_dir}.ipa" "$package_dir/"
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md "$package_dir/"
+          zip -qry "${package_dir}.zip" "$package_dir"
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-release
+          path: qrelay-ios-device-arm64-unsigned.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  windows:
+    name: Build Windows app
+    needs: validate
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Restore locked dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Build release app
+        run: flutter build windows --release --no-pub
+
+      - name: Package Windows bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageDir = 'qrelay-windows-x64-unsigned'
+          New-Item -ItemType Directory -Path $packageDir | Out-Null
+          Copy-Item -Path 'build/windows/x64/runner/Release/*' -Destination $packageDir -Recurse
+          Copy-Item -LiteralPath 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md' -Destination $packageDir
+          Compress-Archive -LiteralPath $packageDir -DestinationPath "${packageDir}.zip"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: qrelay-windows-x64-unsigned.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  linux:
+    name: Build Linux app
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Restore locked dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Build release app
+        run: flutter build linux --release --no-pub
+
+      - name: Package Linux bundle
+        shell: bash
+        run: |
+          package_dir="qrelay-linux-x64-unsigned"
+          mkdir "$package_dir"
+          cp -a build/linux/x64/release/bundle/. "$package_dir/"
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md "$package_dir/"
+          tar -czf "${package_dir}.tar.gz" "$package_dir"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: qrelay-linux-x64-unsigned.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - android
+      - web
+      - macos
+      - ios
+      - windows
+      - linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release metadata
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Add standalone redistribution notices
+        shell: bash
+        run: cp LICENSE NOTICE THIRD_PARTY_NOTICES.md release-assets/
+
+      - name: Generate checksums
+        shell: bash
+        working-directory: release-assets
+        run: |
+          mapfile -d '' files < <(
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z
+          )
+          ((${#files[@]} > 0))
+          sha256sum -- "${files[@]}" > SHA256SUMS
+
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        env:
+          MANUAL_TAG: ${{ inputs.release_tag }}
+          MANUAL_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            release_tag="$GITHUB_REF_NAME"
+            prerelease="false"
+          else
+            release_tag="${MANUAL_TAG:-manual-${GITHUB_RUN_NUMBER}}"
+            prerelease="${MANUAL_PRERELEASE:-true}"
+          fi
+          if [[ ! "$release_tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "Invalid release tag: $release_tag" >&2
+            exit 1
+          fi
+          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.release.outputs.prerelease }}
+        run: |
+          mapfile -t assets < <(find release-assets -maxdepth 1 -type f -print | sort)
+          ((${#assets[@]} > 0)) || {
+            echo "No release assets were produced." >&2
+            exit 1
+          }
+          notes=$'Automated QRelay cross-platform build. Each platform archive includes LICENSE, NOTICE, and THIRD_PARTY_NOTICES.md; those documents are also attached separately.\n\nAndroid is CI debug-key signed for sideload testing, macOS is ad-hoc signed and not notarized, iOS/Windows/Linux are unsigned. Verify SHA256SUMS and apply publisher signing before redistribution.'
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+          else
+            release_args=(release create "$RELEASE_TAG" "${assets[@]}" --target "$GITHUB_SHA" --title "QRelay $RELEASE_TAG" --notes "$notes")
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              release_args+=(--prerelease)
+            fi
+            gh "${release_args[@]}"
+          fi

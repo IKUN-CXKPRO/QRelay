@@ -190,17 +190,21 @@ jobs:
       - name: Build release app
         run: flutter build macos --release --no-pub
 
+      - name: Verify ad-hoc code signature
+        shell: bash
+        run: |
+          app_path="$(find build/macos/Build/Products/Release -maxdepth 1 -type d -name '*.app' -print -quit)"
+          test -n "$app_path"
+          codesign --verify --deep --strict --verbose=2 "$app_path"
+          signature_info="$(codesign -dv --verbose=4 "$app_path" 2>&1)"
+          grep -Fq 'Signature=adhoc' <<< "$signature_info"
+
       - name: Package ad-hoc-signed app
         shell: bash
         run: |
           app_path="$(find build/macos/Build/Products/Release -maxdepth 1 -type d -name '*.app' -print -quit)"
           test -n "$app_path"
-          case "$(uname -m)" in
-            x86_64) artifact_arch="x64" ;;
-            arm64) artifact_arch="arm64" ;;
-            *) echo "Unsupported runner architecture: $(uname -m)" >&2; exit 1 ;;
-          esac
-          package_dir="qrelay-macos-${artifact_arch}-ad-hoc-signed-not-notarized"
+          package_dir="qrelay-macos-ad-hoc-signed-not-notarized"
           mkdir "$package_dir"
           ditto "$app_path" "$package_dir/$(basename "$app_path")"
           cp LICENSE NOTICE THIRD_PARTY_NOTICES.md "$package_dir/"
@@ -211,7 +215,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: macos-release
-          path: qrelay-macos-*-ad-hoc-signed-not-notarized.zip
+          path: qrelay-macos-ad-hoc-signed-not-notarized.zip
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
